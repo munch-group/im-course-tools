@@ -1,23 +1,23 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
   <url>
-    <loc>https://munch-group.github.io/im-course-tools/pages/overview.html</loc>
-    <lastmod>2026-11-05T19:03:23.998Z</lastmod>
-  </url>
-  <url>
-    <loc>https://munch-group.github.io/im-course-tools/api/functionname.html</loc>
-    <lastmod>2026-11-05T19:03:23.997Z</lastmod>
-  </url>
-  <url>
     <loc>https://munch-group.github.io/im-course-tools/api/scriptname.html</loc>
-    <lastmod>2026-11-05T19:03:23.997Z</lastmod>
+    <lastmod>2026-12-06T10:45:31.341Z</lastmod>
   </url>
   <url>
     <loc>https://munch-group.github.io/im-course-tools/api/index.html</loc>
-    <lastmod>2026-11-05T19:03:23.997Z</lastmod>
+    <lastmod>2026-12-06T10:45:31.341Z</lastmod>
   </url>
   <url>
     <loc>https://munch-group.github.io/im-course-tools/pages/example.html</loc>
-    <lastmod>2026-11-05T19:03:23.997Z</lastmod>
+    <lastmod>2026-12-06T10:45:31.342Z</lastmod>
+  </url>
+  <url>
+    <loc>https://munch-group.github.io/im-course-tools/pages/overview.html</loc>
+    <lastmod>2026-12-06T10:45:31.342Z</lastmod>
+  </url>
+  <url>
+    <loc>https://munch-group.github.io/im-course-tools/api/functionname.html</loc>
+    <lastmod>2026-12-06T10:45:31.341Z</lastmod>
   </url>
 </urlset>
