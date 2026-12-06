@@ -1,25 +1,33 @@
-"""Reaching the hosts pixi downloads from, and seeing who signed their certificates.
+"""Reaching the hosts uv downloads from, and seeing who signed their certificates.
 
-A `pixi install` that fails on a student's machine fails for one of three
-reasons almost every time: nothing here can reach the internet at all, this one
-host is blocked, or something on the machine is opening the encrypted
-connection on its way past and signing it again with a certificate of its own.
+A `uv sync` that fails on a student's machine fails for one of three reasons
+almost every time: nothing here can reach the internet at all, this one host is
+blocked, or something on the machine is opening the encrypted connection on its
+way past and signing it again with a certificate of its own.
 
 Antivirus products do the third deliberately, so that they can read what is
-inside, and it breaks pixi while the browser sitting next to it stays perfectly
-happy. The browser is happy because the antivirus installed itself into the
-list of certificate authorities the operating system trusts. pixi carries its
-own list, compiled in, which nothing can install itself into.
+inside. Under pixi that was fatal, because pixi carried its own list of
+certificate authorities and nothing could install itself into it. uv is told to
+use the operating system's list instead (`system-certs` in the course folder's
+pyproject.toml, and `--system-certs` on every uv command `im` runs), and an
+antivirus that intercepts traffic puts its own authority into exactly that
+list. So interception on its own no longer stops uv. It still matters in three
+places, which is why this module still asks:
 
-So "the internet works" is not an answer a student can act on. Who signed the
-certificate is the part that explains the failure, and that is what this asks.
+  - when the product's authority is NOT in the system list (a half-installed
+    antivirus, a campus proxy, a captive portal), uv refuses too;
+  - `uvx` does not read the course folder's settings, so a `uvx` command typed
+    without `--system-certs` is refused where `uv sync` is not;
+  - the Python that runs `im` checks certificates its own way. On Windows that
+    is the system list too. On a Mac a uv-managed Python reads the fixed file
+    /etc/ssl/cert.pem, which knows nothing of what an antivirus added to the
+    Keychain, so `im get` and `im update` can be refused on a Mac where uv sails
+    through.
 
-It asks twice over. The connections here are opened by Python, which trusts a
-different list of authorities on every operating system and can therefore be
-let through where pixi is turned away, so the last thing this module does is
-make pixi itself fetch something and watch what happens. That is the only
-question really being asked: whether the program that fails for the student can
-download.
+The connections below are opened by this Python, so they answer the third
+question. The last thing this module does is make uv itself fetch something and
+watch what happens, which answers the first: whether the program that builds
+the environment can download.
 """
 
 from __future__ import annotations
@@ -29,6 +37,7 @@ import shutil
 import socket
 import ssl
 import subprocess
+import sys
 import tempfile
 import urllib.error
 import urllib.request
@@ -37,16 +46,17 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 
-# What a course environment actually downloads from: conda packages from the
-# first two, anything installed with pip from the next two, and the widgets the
-# course publishes on GitHub from the last two.
+# What a course environment actually downloads from. Packages come from PyPI:
+# the index from pypi.org and the files themselves from files.pythonhosted.org.
+# The Python uv installs is a python-build-standalone release on GitHub, which
+# github.com redirects to one of the two asset hosts after it; which one has
+# changed before, so both are asked.
 HOSTS = (
-    "conda.anaconda.org",
-    "prefix.dev",
     "pypi.org",
     "files.pythonhosted.org",
     "github.com",
     "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
 )
 
 # How a single host turned out. One of these per host, and the doctor decides
@@ -60,7 +70,7 @@ UNREACHABLE = "unreachable"   # the name resolved, the connection did not happen
 
 # Products that put themselves in the middle of an encrypted connection, by the
 # name they sign with. Matching one of these is not a guess: the certificate
-# for conda.anaconda.org says, in writing, that this product issued it.
+# for pypi.org says, in writing, that this product issued it.
 INTERCEPTORS = {
     "kaspersky": "Kaspersky",
     "eset": "ESET",
@@ -197,38 +207,54 @@ def probe_all(hosts=HOSTS, timeout: float = 6.0) -> list[Probe]:
         return list(pool.map(lambda host: probe_host(host, timeout), hosts))
 
 
-# What pixi is asked to fetch. `search` is the one pixi command that downloads
-# without needing a workspace or touching one, and a single package from a
-# single channel costs the index for that channel and nothing else: about a
-# megabyte, once. The package only has to exist; what it says is never read.
-PIXI_SEARCH = ("search", "--limit", "1", "--channel", "conda-forge",
-               "--platform", "noarch", "tqdm")
+# What uv is asked to fetch. Resolving one tiny package from PyPI is the
+# cheapest thing uv does that has to go to the network: the package's index
+# page from pypi.org and its metadata from files.pythonhosted.org, a few
+# kilobytes in all, into a cache thrown away afterwards so that nothing can be
+# answered out of a file uv already had. `iniconfig` is a pure-Python package
+# with no dependencies, so the answer never depends on the platform.
+#
+# The other candidates were tried and rejected. `uv lock` and `uv pip compile`
+# without `--python` both refuse to start on a machine with no Python uv can
+# find, which is precisely the machine whose first `uv sync` failed. `uv python
+# list` answers from a list compiled into uv and never touches the network.
+# Handing `--python` the interpreter running `im` gets round the first problem:
+# whatever is running this has a Python.
+PROBE_REQUIREMENT = "iniconfig\n"
+UV_PROBE = ("pip", "compile", "-", "--no-config", "--no-header", "--quiet",
+            "--color", "never", "--no-python-downloads")
+
+# The flag that makes uv use the operating system's certificates. It was called
+# `--native-tls` before uv 0.11.
+SYSTEM_CERTS = "--system-certs"
+OLD_SYSTEM_CERTS = "--native-tls"
 
 # How that attempt turned out.
-DOWNLOADED = "downloaded"     # pixi's own downloads work, and that settles it
-REFUSED = "refused"           # a certificate pixi would not accept
+DOWNLOADED = "downloaded"     # uv's own downloads work, and that settles it
+REFUSED = "refused"           # a certificate uv would not accept
 STOPPED = "stopped"           # the connection did not happen at all
 SLOW = "slow"                 # it was still trying when we stopped waiting
 PUZZLING = "puzzling"         # it failed for a reason this does not recognise
-NOT_TRIED = "not-tried"       # pixi is not here, or the internet was not asked
+NOT_TRIED = "not-tried"       # uv is not here, or the internet was not asked
 
-# The words pixi uses when a certificate is the problem. rattler, underneath
-# pixi, says "invalid peer certificate: UnknownIssuer" almost verbatim when an
-# antivirus has signed the connection, and this is that sentence.
+# The words uv uses when a certificate is the problem. uv says "invalid peer
+# certificate: UnknownIssuer" (or, with system certificates on a Mac, "... is
+# not trusted") when something it does not trust has signed the connection.
 REFUSED_WORDS = ("certificate", "unknownissuer", "self-signed", "self signed",
-                 "handshake", "tls", "webpki")
+                 "handshake", "tls", "webpki", "not trusted")
 
 # And when the connection never happened. Both lists are read after the fact,
 # so a message that matches neither is reported rather than guessed at.
 STOPPED_WORDS = ("connect error", "connection refused", "connection reset",
                  "connection closed", "dns error", "failed to lookup",
                  "no such host", "timed out", "timeout", "os error",
-                 "error sending request", "proxy", "network is unreachable")
+                 "error sending request", "proxy", "network is unreachable",
+                 "failed to fetch")
 
 
 @dataclass
 class Download:
-    """pixi's own attempt at one download, and what it said about it."""
+    """uv's own attempt at one download, and what it said about it."""
 
     outcome: str
     lines: list[str] = field(default_factory=list)
@@ -239,27 +265,29 @@ class Download:
 
     @property
     def failed(self) -> bool:
-        """Whether pixi could not download, as opposed to could not be asked."""
+        """Whether uv could not download, as opposed to could not be asked."""
         return self.outcome in (REFUSED, STOPPED, SLOW)
 
 
 def readable(output: str, keep: int = 4) -> list[str]:
-    """pixi's error without the box it is drawn in, innermost cause last.
+    """uv's error without its prefixes, innermost cause last.
 
-    pixi draws its errors as a tree of box-drawing characters and wraps long
-    urls across lines, neither of which survives being quoted in a report or
-    read out over a phone. The cause is at the bottom, so it is the bottom that
-    is kept.
+    uv writes an error as a first line and a column of `cause:` lines under it,
+    each one a layer further in. The cause that explains anything is at the
+    bottom, so it is the bottom that is kept. The box-drawing characters are
+    still stripped, for whichever tool draws its errors as a tree next.
     """
     lines: list[str] = []
     for raw in output.splitlines():
         line = raw.strip()
-        if line.startswith("Error:"):          # the first line carries both
-            line = line[len("Error:"):]
+        for prefix in ("Error:", "error:", "Caused by:", "cause:"):
+            if line.startswith(prefix):
+                line = line[len(prefix):]
+                break
         line = line.lstrip("×│├└╰┌─▶ ").strip()
-        if not line or line.startswith("Using channels"):
+        if not line or line.startswith(("Using channels", "hint:")):
             continue
-        # A url that pixi wrapped: put it back together rather than reporting
+        # A url that was wrapped: put it back together rather than reporting
         # half of one on a line of its own.
         if lines and lines[-1].count("(") > lines[-1].count(")"):
             lines[-1] += line
@@ -268,36 +296,38 @@ def readable(output: str, keep: int = 4) -> list[str]:
     return lines[-keep:]
 
 
-def pixi_download(executable=None, timeout: float = 45.0) -> Download:
-    """Make pixi itself fetch one small file, and report how that went.
+def uv_download(executable=None, python=None, timeout: float = 45.0,
+                system_certs: str = SYSTEM_CERTS) -> Download:
+    """Make uv itself fetch one small thing from PyPI, and report how that went.
 
-    This is the only check that asks the question in the student's own terms.
-    Everything else here is Python reaching a host, which on Windows means
-    trusting whatever the operating system trusts — including the certificate
-    an antivirus signs with. pixi trusts only the list compiled into it, so
-    Python getting through is not evidence that pixi will.
+    This is the check that asks the question in the student's own terms. The
+    probes above are this Python reaching a host, and this Python does not check
+    certificates the way uv does (see the module docstring), so its getting
+    through, or not, is evidence about `im` rather than about `uv sync`.
 
-    It downloads into a cache of its own, thrown away afterwards, for two
-    reasons: pixi has to go to the network rather than answer out of a file it
-    already had, and `im doctor` has to leave nothing behind.
+    uv is given the operating system's certificates, the same as the course
+    folder gives it, and a cache of its own that is thrown away afterwards, so
+    that it has to go to the network and so that `im doctor` leaves nothing
+    behind. Retries are cut to one: uv retries three times by default, which on
+    a blocked network is most of a minute spent learning what the first try
+    already said.
     """
-    executable = executable or shutil.which("pixi")
     if executable is None:
         return Download(NOT_TRIED)
+    python = python or sys.executable
 
     # Emptied by hand rather than by TemporaryDirectory, because its own
-    # cleanup raises, and it raises OSError, and the only thing to do with an
-    # OSError from around here is report that pixi never got to try. On Windows
-    # a cache pixi has just written is exactly where a file left open or marked
-    # read-only turns up, so that would mean answering "pixi could not even
-    # start" on the strength of a download that had in fact just succeeded.
+    # cleanup raises OSError, and on Windows a cache uv has just written is
+    # exactly where a file left open turns up. That would mean answering "uv
+    # could not even start" on the strength of a download that had succeeded.
     cache = tempfile.mkdtemp(prefix="im-doctor-")
     try:
         finished = subprocess.run(
-            [str(executable), *PIXI_SEARCH],
-            capture_output=True, text=True, timeout=timeout,
-            env=dict(os.environ, PIXI_CACHE_DIR=cache, RATTLER_CACHE_DIR=cache,
-                     PIXI_NO_PROGRESS="true", PIXI_COLOR="never"),
+            [str(executable), *UV_PROBE, "--python", str(python),
+             "--cache-dir", cache, system_certs],
+            input=PROBE_REQUIREMENT, capture_output=True, text=True, timeout=timeout,
+            env=dict(os.environ, UV_HTTP_RETRIES="1", UV_NO_PROGRESS="1",
+                     NO_COLOR="1"),
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except subprocess.TimeoutExpired:

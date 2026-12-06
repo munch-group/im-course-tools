@@ -10,8 +10,21 @@ import os
 import urllib.request
 from pathlib import Path
 
+from .uvenv import COURSE_NAME, is_course_folder
+
 # Where the course folder is published. Change this if the website moves.
 DEFAULT_BASE_URL = "https://munch-group.org/instructing-machines"
+
+# Where on that site the uv course folder and everything built with it lives:
+# the folder's zip, its pyproject.toml and uv.lock, and the project zips.
+#
+# They have a folder of their own because the pixi course folder is still
+# published at the old paths, frozen, for retakers and re-exam students whose
+# folders are pixi ones. An `im` from before uv reads those paths and must go
+# on finding pixi files there; this one reads only what is under here. The
+# chapter notebooks are not under it: they are the same for both, and an old
+# `im get iteration` has to keep finding them where it always has.
+ENV_PREFIX = "uv"
 
 
 def base_url() -> str:
@@ -25,9 +38,12 @@ def base_url() -> str:
     """
     return os.environ.get("IM_COURSE_URL", DEFAULT_BASE_URL).rstrip("/")
 
-# The file that marks a folder as *the* course folder. It is the pixi manifest,
-# so the marker is the same thing that makes the folder work at all.
-MARKER = "pixi.toml"
+# The file that marks a folder as *the* course folder: the pyproject.toml uv
+# builds the environment from, so the marker is the same thing that makes the
+# folder work at all. A bare pyproject.toml is far too common to count on its
+# own, so its `[project] name` has to be the course's as well (see
+# `uvenv.is_course_folder`).
+MARKER = "pyproject.toml"
 
 
 class CourseFolderNotFound(Exception):
@@ -36,6 +52,12 @@ class CourseFolderNotFound(Exception):
 
 def url_for(path: str) -> str:
     return f"{base_url()}/{path.lstrip('/')}"
+
+
+def env_path(path: str) -> str:
+    """A path in the uv part of the site, which is where everything built with
+    the course environment is published (see ENV_PREFIX)."""
+    return f"{ENV_PREFIX}/{path.lstrip('/')}"
 
 
 def fetch_bytes(path: str, timeout: int = 60) -> bytes:
@@ -52,12 +74,13 @@ def fetch_bytes(path: str, timeout: int = 60) -> bytes:
 
 
 def fetch(path: str, timeout: int = 60) -> str:
-    """The same, for the files that are text: notebooks, manifests, pixi.toml."""
+    """The same, for the files that are text: notebooks, indexes, uv.lock."""
     return fetch_bytes(path, timeout).decode("utf-8")
 
 
 def course_folder(start: Path | None = None) -> Path:
-    """The course folder: the nearest folder at or above `start` holding pixi.toml.
+    """The course folder: the nearest folder at or above `start` whose
+    pyproject.toml names the course.
 
     Walking up rather than taking the working directory means `im get` puts a
     notebook in the course folder whether it is run there or two subfolders
@@ -70,10 +93,13 @@ def course_folder(start: Path | None = None) -> Path:
 
     here = (start or Path.cwd()).resolve()
     for folder in [here, *here.parents]:
-        if (folder / MARKER).is_file():
-            return folder
+        try:
+            if is_course_folder(folder):
+                return folder
+        except OSError:                         # a folder we may not look in
+            continue
     raise CourseFolderNotFound(
         "This does not look like your course folder: nothing here, or in any\n"
-        f"folder above it, has a {MARKER} in it.\n\n"
+        f"folder above it, has a {MARKER} naming {COURSE_NAME} in it.\n\n"
         "Open the course folder in VS Code and try again from its terminal."
     )

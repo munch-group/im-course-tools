@@ -19,6 +19,12 @@ twice is what this command is trying to stop doing.
 
 Only failures set the exit code. A course folder inside OneDrive is worth a
 paragraph and is not worth telling a student their setup is broken over.
+
+This is the first of three layers of diagnosis. When the course environment is
+too broken for its own `im` to start, the same checks run from a throwaway copy:
+`uvx --system-certs --managed-python --from im-course-tools@latest im doctor`.
+When uv itself cannot download anything, the folder's diagnose.sh / diagnose.ps1
+need no Python at all and write a report of their own.
 """
 
 from __future__ import annotations
@@ -29,7 +35,7 @@ import platform
 import sys
 from pathlib import Path
 
-from .checks import (CHECKS, FAIL, MACHINE, OK, PIXI, SHELL, WARN, Context,
+from .checks import (CHECKS, FAIL, MACHINE, OK, SHELL, UV, WARN, Context,
                      Finding)
 
 REPORT_NAME = "im-doctor-report.txt"
@@ -42,10 +48,13 @@ REPORT_VARIABLES = (
     "http_proxy", "https_proxy", "all_proxy", "no_proxy",
     "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
     "NODE_EXTRA_CA_CERTS", "PIP_CERT", "PIP_INDEX_URL",
-    "CONDA_PREFIX", "CONDA_DEFAULT_ENV", "CONDA_CHANNELS", "CONDA_SSL_VERIFY",
-    "VIRTUAL_ENV", "ZDOTDIR",
-    "PIXI_PROJECT_ROOT", "PIXI_PROJECT_NAME", "PIXI_ENVIRONMENT_NAME", "PIXI_CACHE_DIR",
-    "RATTLER_CACHE_DIR", "IM_COURSE_URL", "IM_COURSE_FOLDER",
+    "CONDA_PREFIX", "CONDA_DEFAULT_ENV",
+    "VIRTUAL_ENV", "VIRTUAL_ENV_PROMPT", "ZDOTDIR", "XDG_BIN_HOME", "XDG_DATA_HOME",
+    "UV", "UV_CACHE_DIR", "UV_PYTHON", "UV_PYTHON_PREFERENCE", "UV_PYTHON_INSTALL_DIR",
+    "UV_PYTHON_DOWNLOADS", "UV_PROJECT_ENVIRONMENT", "UV_INDEX_URL", "UV_DEFAULT_INDEX",
+    "UV_INDEX", "UV_EXTRA_INDEX_URL", "UV_SYSTEM_CERTS", "UV_NATIVE_TLS", "UV_OFFLINE",
+    "UV_NO_CONFIG", "UV_LINK_MODE",
+    "IM_COURSE_URL", "IM_COURSE_FOLDER",
 )
 
 # What the report is written with, so it survives Notepad.
@@ -163,11 +172,12 @@ def first_thing(wrong: list[Finding]) -> Finding | None:
     is no use handing somebody the fourth step while they are standing on the
     second. So the rest waits for the next run.
 
-    Unless what is wrong is pixi itself or the terminal it is typed into, in
-    which case `pixi shell` is not going to work either and saying so first
-    would leave a student trying to climb a step that is not there.
+    Unless what is wrong is uv itself or the terminal it is typed into, in
+    which case activating the environment is not going to work either, and
+    saying so first would leave a student trying to climb a step that is not
+    there.
     """
-    if any(finding.group in (PIXI, SHELL) for finding in wrong):
+    if any(finding.group in (UV, SHELL) for finding in wrong):
         return None
     return next((finding for finding in wrong if finding.alone), None)
 
@@ -221,6 +231,11 @@ def render_report(findings: list[Finding], context: Context, version: str = "") 
     lines.append(f"  platform     {platform.platform()}")
     lines.append(f"  working dir  {context.cwd}")
     lines.append(f"  course dir   {context.folder or 'not found'}")
+    if context.uv is not None:
+        shown = ".".join(map(str, context.uv_version)) if context.uv_version else "?"
+        lines.append(f"  uv           {shown} at {context.uv}")
+    if context.uv_on_path is not None:
+        lines.append(f"  uv on PATH   {context.uv_on_path}")
     lines.append("")
     for name in REPORT_VARIABLES:
         value = os.environ.get(name)
@@ -231,16 +246,22 @@ def render_report(findings: list[Finding], context: Context, version: str = "") 
 
 def diagnose(echo, *, offline: bool = False, report: bool = False,
              cwd: Path | None = None, checks=CHECKS, version: str = "",
-             stream=None, verbose: bool = False) -> int:
+             stream=None, verbose: bool = False, ci: bool = False,
+             fix: bool = False) -> int:
     """Look at everything, say what was found, and say what to do about it.
 
     Everything looked at is kept, and only what is wrong is printed unless
     `verbose`. The count of the rest is printed too, so that a scan which found
     nothing to say still visibly happened.
+
+    `ci` leaves out everything that asks VS Code itself (its extensions, the
+    folders it has opened, the user's settings), since a CI runner has none.
+    `fix` lets the one repair `im doctor` makes, putting back the folder's
+    interpreter entry in .vscode/settings.json, happen on the way past.
     """
     context = Context(system=platform.system(),
                       cwd=Path(cwd) if cwd else Path.cwd(),
-                      offline=offline)
+                      offline=offline, ci=ci, fix=fix)
     mark = marks(stream)
     # Asked once, and every line that reaches the screen goes through it. The
     # report is a file written as UTF-8 whatever the terminal is, so it keeps

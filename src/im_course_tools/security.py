@@ -1,10 +1,15 @@
-"""What else on this machine might be standing between pixi and the internet.
+"""What else on this machine might be standing between uv and the internet.
 
-Third-party antivirus is the single most common reason a student's `pixi
-install` fails on a laptop whose browser works perfectly. It inspects encrypted
-traffic by signing it again itself, which pixi refuses, and it holds files open
-while pixi is unpacking them, which fails in a way that looks random and moves
-around between runs.
+Third-party antivirus used to be the single most common reason a student's
+install failed on a laptop whose browser worked perfectly, because it inspects
+encrypted traffic by signing it again itself and pixi refused that. uv is set up
+to trust the operating system's certificates, which is where an antivirus puts
+its own, so that particular failure is now the exception: it is left to a
+product whose certificate never made it into the system's list, or a `uvx`
+command typed without `--system-certs`. The other half of the trouble is
+unchanged. Antivirus holds files open while uv is unpacking them, and
+quarantines a freshly downloaded python.exe, both of which fail in a way that
+looks random and moves around between runs.
 
 Nothing here changes a setting or asks for a password. It only reads what the
 machine already publishes about itself: on Windows the register of antivirus
@@ -20,7 +25,6 @@ import shutil
 import subprocess
 import sys
 from dataclasses import dataclass, field
-from pathlib import Path
 
 # Asked of Windows itself. Every antivirus registers here, including Defender,
 # which is why the answer has to be read rather than counted.
@@ -31,14 +35,14 @@ ANTIVIRUS_QUERY = (
 
 # Whether Windows is refusing writes to Documents and Desktop. It is off by
 # default, but a managed university laptop often has it on, and a course folder
-# on the Desktop is then a folder pixi cannot write to.
+# on the Desktop is then a folder uv cannot write the environment into.
 RANSOMWARE_QUERY = (
     "(Get-MpPreference).EnableControlledFolderAccess"
 )
 
 # Products worth naming on a Mac, and where they leave themselves. The last few
 # are not antivirus at all but outbound firewalls and campus network agents,
-# which block pixi in exactly the same way and are worth the same sentence.
+# which block uv in exactly the same way and are worth the same sentence.
 MACOS_PRODUCTS = (
     ("Sophos", ("/Applications/Sophos*", "/Library/Sophos Anti-Virus")),
     ("ESET", ("/Applications/ESET*",)),
@@ -154,15 +158,3 @@ def survey(system: str | None = None) -> Survey:
     if system == "Darwin":
         return macos_survey()
     return Survey(products=[], asked=False)
-
-
-def pixi_locations(home: Path | None = None) -> list[Path]:
-    """Where pixi puts itself, whether or not the terminal can see it.
-
-    A student who ran the installer and then read "pixi is not installed" has
-    almost always just not opened a new terminal since, and the difference
-    matters: one is a five-second fix and the other is a download.
-    """
-    home = home or Path.home()
-    candidates = [home / ".pixi" / "bin" / "pixi", home / ".pixi" / "bin" / "pixi.exe"]
-    return [path for path in candidates if path.exists()]

@@ -69,5 +69,6 @@ def download(folder: Path, stem: str, echo) -> int:
         echo(f"\nYou already had {stem}.ipynb, so I left it exactly as it was.")
         echo(f"The fresh copy is {target.name}.")
     else:
-        echo(f"\nSaved {target.name}. Open it in VS Code and pick the .pixi kernel.")
+        echo(f"\nSaved {target.name}. Open it in VS Code. If it asks for a kernel,")
+        echo("pick the starred .venv one.")
     return 0

@@ -17,6 +17,17 @@ import pytest
 
 from im_course_tools import editor
 
+# The real one, before the fixture below swaps it for a temporary folder.
+REAL_USER_DATA_DIR = editor.user_data_dir
+
+@pytest.fixture(autouse=True)
+def no_real_vscode(tmp_path, monkeypatch):
+    """Profiles and user settings are looked for in a temporary folder, never the real one."""
+    data = tmp_path / "vscode-data"
+    monkeypatch.setattr(editor, "user_data_dir", lambda *a, **k: data)
+    return data
+
+
 CONFLICTS = json.dumps({
     "extensions": [
         {"id": "ms-python.vscode-python-envs", "why": "It has no pixi support."},
@@ -82,7 +93,7 @@ def test_repair_uninstalls_the_conflict_and_says_why(fake_code, monkeypatch):
     printed = "\n".join(said)
     assert "Removed the VS Code extension ms-python.vscode-python-envs." in printed
     assert "It has no pixi support." in printed
-    assert "Reload VS Code" in printed
+    assert "Developer: Reload Window" in printed
 
 
 def test_repair_does_nothing_without_vs_code(monkeypatch):
@@ -118,7 +129,7 @@ def test_a_failed_uninstall_tells_the_student_what_to_do(tmp_path, monkeypatch):
     printed = "\n".join(said)
     assert "Could not remove" in printed
     assert "Extensions view" in printed
-    assert "Reload VS Code" not in printed
+    assert "Reload Window" not in printed
 
 
 def test_code_command_finds_the_one_inside_the_application(tmp_path, monkeypatch):
@@ -193,8 +204,206 @@ def test_a_folder_uri_becomes_the_path_it_names(uri, expected):
 
 def test_vscode_keeps_its_memory_somewhere_different_on_each_system(tmp_path):
     home = tmp_path
-    assert editor.user_data_dir("Darwin", home, {}) == \
+    assert REAL_USER_DATA_DIR("Darwin", home, {}) == \
         home / "Library" / "Application Support" / "Code"
-    assert editor.user_data_dir("Windows", home, {"APPDATA": str(tmp_path / "Roaming")}) == \
+    assert REAL_USER_DATA_DIR("Windows", home, {"APPDATA": str(tmp_path / "Roaming")}) == \
         tmp_path / "Roaming" / "Code"
-    assert editor.user_data_dir("Linux", home, {}) == home / ".config" / "Code"
+    assert REAL_USER_DATA_DIR("Linux", home, {}) == home / ".config" / "Code"
+
+
+# --- profiles ------------------------------------------------------------------ #
+
+def write_profiles(data: Path, entries: list) -> None:
+    storage = data / "User" / "globalStorage" / "storage.json"
+    storage.parent.mkdir(parents=True, exist_ok=True)
+    storage.write_text(json.dumps({"userDataProfiles": entries, "other": 1}))
+
+
+def test_profiles_are_read_from_vs_codes_storage(no_real_vscode):
+    write_profiles(no_real_vscode, [
+        {"location": "-6a1b2c3d", "name": "Python course"},
+        {"location": "builtin/agents", "name": "Agents",
+         "useDefaultFlags": {"settings": True, "extensions": True}},
+        {"name": ""},
+        "nonsense",
+    ])
+    found = editor.profiles()
+    assert [p.name for p in found] == ["Python course", "Agents"]
+    assert found[0].folder == no_real_vscode / "User" / "profiles" / "-6a1b2c3d"
+    assert found[0].own_extensions and found[0].own_settings
+    assert found[1].folder == no_real_vscode / "User" / "profiles" / "builtin" / "agents"
+    assert not found[1].own_extensions and not found[1].own_settings
+
+
+@pytest.mark.parametrize("content", ["", "not json", "[]", '{"userDataProfiles": 3}'])
+def test_a_storage_file_that_is_not_as_expected_is_no_profiles(no_real_vscode, content):
+    storage = no_real_vscode / "User" / "globalStorage" / "storage.json"
+    storage.parent.mkdir(parents=True)
+    storage.write_text(content)
+    assert editor.profiles() == []
+
+
+@pytest.fixture
+def profiled_code(tmp_path: Path):
+    """A `code` with the conflict in the default profile and in 'Work', not in 'Home'."""
+    log = tmp_path / "calls.log"
+    script = tmp_path / "code"
+    script.write_text(
+        "#!/bin/sh\n"
+        f'echo "$@" >> "{log}"\n'
+        'if [ "$1" = "--list-extensions" ]; then\n'
+        '  if [ "$3" = "Home" ]; then echo ms-python.python; exit 0; fi\n'
+        "  echo munch-group.im-pixi-vscode\n"
+        "fi\n"
+        "exit 0\n"
+    )
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    return script, log
+
+
+def test_a_conflict_is_removed_from_every_profile_that_has_it(no_real_vscode,
+                                                              profiled_code):
+    write_profiles(no_real_vscode, [
+        {"location": "a", "name": "Work"},
+        {"location": "b", "name": "Home"},
+        {"location": "c", "name": "Shared", "useDefaultFlags": {"extensions": True}},
+    ])
+    script, log = profiled_code
+    said: list[str] = []
+    named = [editor.Conflict(editor.PIXI_EXTENSION, "It is the pixi one.")]
+    assert editor.remove_conflicts(named, said.append, command=script) == 2
+    calls = log.read_text().splitlines()
+    assert f"--uninstall-extension {editor.PIXI_EXTENSION}" in calls
+    assert f"--uninstall-extension {editor.PIXI_EXTENSION} --profile Work" in calls
+    assert not any("Home" in c and "uninstall" in c for c in calls)
+    # A profile sharing the default's extensions is not asked separately.
+    assert not any("Shared" in c for c in calls)
+    printed = "\n".join(said)
+    assert "from the VS Code profile 'Work'" in printed
+    assert printed.count("It is the pixi one.") == 1          # said once, not per profile
+
+
+# --- the student's user settings ---------------------------------------------- #
+
+USER = ('{\n'
+        '    // my editor\n'
+        '    "editor.fontSize": 14,\n'
+        '    "python.useEnvironmentsExtension": false,\n'
+        '    "workbench.colorTheme": "Solarized Light"\n'
+        '}\n')
+
+
+def user_file(data: Path, text: str, profile: str | None = None) -> Path:
+    base = data / "User" if profile is None else data / "User" / "profiles" / profile
+    base.mkdir(parents=True, exist_ok=True)
+    (base / "settings.json").write_text(text)
+    return base / "settings.json"
+
+
+def test_the_switch_is_removed_from_every_user_settings_file(no_real_vscode):
+    default = user_file(no_real_vscode, USER)
+    profile = user_file(no_real_vscode, '{"python.useEnvironmentsExtension": false}',
+                        profile="abc123")
+    untouched = user_file(no_real_vscode, '{"python.useEnvironmentsExtension": true}',
+                          profile="def456")
+    said: list[str] = []
+    assert editor.repair_user_settings(said.append, now=0) == 2
+    assert default.read_text() == USER.replace(
+        '    "python.useEnvironmentsExtension": false,\n', "")
+    assert profile.read_text() == "{}"
+    assert "true" in untouched.read_text()                      # not the extension's doing
+    assert len(list(default.parent.glob("settings.json.*.backup"))) == 1
+    assert "Developer: Reload Window" in "\n".join(said)
+
+
+def test_repairing_twice_changes_nothing_the_second_time(no_real_vscode):
+    user_file(no_real_vscode, USER)
+    editor.repair_user_settings(lambda line: None)
+    said: list[str] = []
+    assert editor.repair_user_settings(said.append) == 0
+    assert said == []
+
+
+def test_a_user_settings_file_that_cannot_be_read_is_left_alone(no_real_vscode):
+    broken = user_file(no_real_vscode, '{"python.useEnvironmentsExtension": false')
+    assert editor.repair_user_settings(lambda line: None) == 0
+    assert broken.read_text() == '{"python.useEnvironmentsExtension": false'
+
+
+def test_the_settings_that_outrank_the_venv_are_reported_not_removed(no_real_vscode):
+    path = user_file(no_real_vscode,
+                     '{"python.defaultInterpreterPath": "/usr/bin/python3"}')
+    assert editor.outranking_here() == [(path, "python.defaultInterpreterPath")]
+    editor.repair_user_settings(lambda line: None)
+    assert "defaultInterpreterPath" in path.read_text()
+
+
+def test_a_dated_backup_never_overwrites_an_earlier_one(tmp_path):
+    target = tmp_path / "settings.json"
+    target.write_text("first")
+    one = editor.timestamped_backup(target, now=1000)
+    target.write_text("second")
+    two = editor.timestamped_backup(target, now=1000)
+    assert one != two
+    assert one.read_text() == "first" and two.read_text() == "second"
+    assert one.name.endswith(".backup") and two.name.endswith(".backup")
+
+
+# --- reading and editing JSON with comments ------------------------------------ #
+
+def test_comments_and_trailing_commas_are_read_as_vs_code_reads_them():
+    text = ('{\n  // a comment with "quotes" and a , comma\n'
+            '  "url": "https://example.org/a//b", /* inline */\n'
+            '  "list": [1, 2, ],\n  "nested": {"x": "/* not a comment */"},\n}\n')
+    assert editor.parse(text) == {"url": "https://example.org/a//b", "list": [1, 2],
+                                  "nested": {"x": "/* not a comment */"}}
+
+
+@pytest.mark.parametrize("text", ["", "[]", '{"a": 1', '{"a" 1}', '{"a": 1} extra',
+                                  '{"a": "unclosed}', "{/* never closed }"])
+def test_what_is_not_one_object_raises(text):
+    with pytest.raises(ValueError):
+        editor.members(text)
+
+
+@pytest.mark.parametrize("before, after", [
+    ('{\n    "a": 1,\n    "x": false\n}\n', '{\n    "a": 1\n}\n'),
+    ('{\n    "x": false,\n    "a": 1\n}\n', '{\n    "a": 1\n}\n'),
+    ('{"x": false}', '{}'),
+    ('{\n    "a": 1,\n    "x": false,\n}\n', '{\n    "a": 1,\n}\n'),
+    ('{\n    "x": false, // why\n    "a": 1\n}\n', '{\n    "a": 1\n}\n'),
+])
+def test_a_key_is_removed_with_its_line_and_nothing_else(before, after):
+    assert editor.remove_setting(before, "x") == after
+
+
+def test_setting_an_existing_key_changes_only_its_value():
+    text = '{\n    // keep me\n    "a": 1, // and me\n    "b": 2\n}\n'
+    assert editor.set_setting(text, "a", "5") == \
+        '{\n    // keep me\n    "a": 5, // and me\n    "b": 2\n}\n'
+
+
+@pytest.mark.parametrize("text", ['{}', '{\n}\n', '{\n    "a": 1\n}\n',
+                                  '{\n    "a": 1,\n}\n', '{\n    "a": 1 // c\n}\n'])
+def test_a_new_key_goes_at_the_end_and_the_file_still_reads(text):
+    edited = editor.set_setting(text, "new", '"value"', comment="    // why")
+    assert editor.parse(edited)["new"] == "value"
+    assert "// why" in edited
+    if '"a"' in text:
+        assert editor.parse(edited)["a"] == 1
+
+
+def test_merging_adds_and_replaces_and_keeps_the_rest():
+    mine = '{\n    // mine\n    "mine.only": true,\n    "shared": "old"\n}\n'
+    theirs = ('{\n    // why shared\n    "shared": "new",\n\n'
+              '    // why added\n    "added": [1, 2]\n}\n')
+    merged = editor.merge_settings(mine, theirs)
+    assert editor.parse(merged) == {"mine.only": True, "shared": "new", "added": [1, 2]}
+    assert "// mine" in merged and "// why added" in merged
+    assert "// why shared" not in merged          # their key's comment stays theirs
+    assert editor.merge_settings(merged, theirs) == merged
+
+
+def test_merging_what_is_already_there_returns_it_character_for_character():
+    mine = '{\n  "a":   1,   // odd spacing\n  "b": [ 1,2 ]\n}'
+    assert editor.merge_settings(mine, '{"a": 1, "b": [1, 2]}') == mine

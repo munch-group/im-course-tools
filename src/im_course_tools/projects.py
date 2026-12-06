@@ -12,10 +12,22 @@ import io
 import zipfile
 from pathlib import Path
 
-from .course import fetch, fetch_bytes, url_for
+from .course import env_path, fetch, fetch_bytes, url_for
 
-INDEX = "project-files/index.txt"
+# Where the website publishes the projects: an index naming them, and one zip
+# each beside it. Under the uv part of the site, because a project zip is built
+# for the environment it is run in, and the pixi ones stay where an `im` from
+# before uv still looks for them.
+PUBLISHED = env_path("projects")
+INDEX = f"{PUBLISHED}/index.txt"
+
+# Where they land, inside the course folder.
 FOLDER = "projects"
+
+
+def zip_path(name: str) -> str:
+    """Where on the website the zip for project `name` is."""
+    return f"{PUBLISHED}/{name}.zip"
 
 
 def available() -> list[str]:
@@ -82,8 +94,8 @@ def download(folder: Path, name: str, echo) -> int:
         echo(f"move your {FOLDER}/{name} folder first, then ask again.")
         return 1
 
-    echo(f"Fetching {url_for(f'project-files/{name}.zip')}")
-    data = fetch_bytes(f"project-files/{name}.zip")
+    echo(f"Fetching {url_for(zip_path(name))}")
+    data = fetch_bytes(zip_path(name))
 
     # Every zip in the world starts with these four bytes. If these are not
     # them, what came back is a "page not found" page wearing a zip's name.
@@ -108,5 +120,8 @@ def download(folder: Path, name: str, echo) -> int:
     archive.extractall(target, members=members)
 
     echo(f"\nSaved {FOLDER}/{name} ({len(members)} files).")
-    echo(f"Open the folder in VS Code and start with {name}.py.")
+    # Found in the Explorer rather than opened as a folder of its own: VS Code
+    # reads the course settings and finds the course Python only in the folder
+    # it has open, and that has to stay the course folder.
+    echo(f"Find it in VS Code's Explorer, under {FOLDER}, and start with {name}.py.")
     return 0

@@ -5,13 +5,17 @@
     im get alignmentproject  a whole project
     im get                   everything on offer
     im update                refresh the course folder from the website
+    im retire-pixi           clear away last year's pixi course folder
 
-"Is my environment working?" is deliberately not on that list. It is answered by
-`pixi run check`, which runs the course folder's own .check_env.py, because a
-check that arrives inside the environment cannot say whether installing that
-environment worked. An `im check` in front of it would add nothing: `pixi global
-install` puts `im` beside the pixi binary, so the lost PATH that stops `pixi run
-check` stops `im` too.
+There is no separate "is my environment working?" command, because the answer
+comes in three layers and none of them is a fourth `im` command. `im doctor`,
+run from the course .venv in VS Code's terminal, is the first resort: it is
+already installed and needs no network to start. When the environment is what
+is broken, the same doctor runs from outside it, with `uvx --system-certs
+--managed-python --from im-course-tools@latest im doctor`. And when uv itself
+cannot get that far, diagnose.sh / diagnose.ps1 in the course folder need no
+Python at all: they arrive in the zip before uv does, which makes them the one
+diagnostic certain to exist.
 
 Every command that writes something writes it into the course folder, found by
 walking up from wherever the student happens to be, and none of them ever
@@ -29,10 +33,11 @@ out for itself — whether they have the minutes their course folder needs.
 from __future__ import annotations
 
 import urllib.error
+from pathlib import Path
 
 import click
 
-from . import environment, notebooks, projects, release
+from . import environment, notebooks, projects, release, retire
 from .course import CourseFolderNotFound, course_folder
 from .doctor import diagnose
 
@@ -55,7 +60,7 @@ def _confirm(question: str) -> bool:
     Defaulting to yes, because the only question ever asked here is asked about
     something worth doing. A terminal with nobody at it — a script, a pipe,
     anything that closed stdin — answers no rather than hanging: minutes of
-    `pixi install` that nobody asked for are worse than minutes not spent.
+    refreshing that nobody asked for are worse than minutes not spent.
     """
     try:
         return click.confirm(question, default=True)
@@ -114,7 +119,12 @@ def main() -> None:
               help="Do not upgrade `im` itself first.")
 @click.option("-v", "--verbose", is_flag=True,
               help="Also show the things that were looked at and were fine.")
-def doctor(report: bool, offline: bool, no_upgrade: bool, verbose: bool) -> None:
+@click.option("--ci", is_flag=True,
+              help="For a test machine: skip the VS Code checks, never upgrade.")
+@click.option("--fix", is_flag=True,
+              help="Put back the folder's choice of Python if it has been changed.")
+def doctor(report: bool, offline: bool, no_upgrade: bool, verbose: bool,
+           ci: bool, fix: bool) -> None:
     """Work out why the course setup is not working.
 
     Unlike the other commands this one runs anywhere, because not being in the
@@ -124,12 +134,18 @@ def doctor(report: bool, offline: bool, no_upgrade: bool, verbose: bool) -> None
     says yes to it: a stale `im` is the one fault that would otherwise be
     diagnosed by the very code that has the bug, and a stale course folder is
     among the commonest faults it finds. Both are put right before the scan
-    rather than reported by it. Everything else it only reads.
+    rather than reported by it. Everything else it only reads, unless told
+    `--fix`, which restores the folder's `python-envs.pythonProjects` entry.
+
+    `--ci` is for the workflow that builds the course folder on a fresh runner.
+    There is no VS Code there to check, and an upgrade in the middle of a test
+    would test some other version than the one the run is about.
     """
-    if not offline and not no_upgrade:
+    if not offline and not no_upgrade and not ci:
         _upgrade_first()
     raise SystemExit(diagnose(click.echo, offline=offline, report=report,
-                              version=__version__, verbose=verbose))
+                              version=__version__, verbose=verbose,
+                              ci=ci, fix=fix))
 
 
 @main.command()
@@ -142,7 +158,7 @@ def get(name: str | None, no_upgrade: bool) -> None:
     Upgrades `im` first when there is a newer one, before a word of the
     catalogue is fetched, so that what arrives is read by the code that was
     released alongside it. A chapter published this morning can want a package
-    that only this morning's pixi.toml knows about, which is why the course
+    that only this morning's uv.lock knows about, which is why the course
     folder is offered the same fix on the way past.
     """
     if not no_upgrade:
@@ -212,11 +228,13 @@ def get(name: str | None, no_upgrade: bool) -> None:
 def update(no_upgrade: bool) -> None:
     """Refresh the course folder's own files and environment.
 
-    The environment, the tasks, the script that points VS Code at pixi and VS
-    Code's own settings all live in files the student downloaded once and has
-    no reason to maintain, so a fix to any of them reaches them the same way:
-    whatever is out of date is replaced with what the website is publishing
-    now, and their own copy is kept beside it.
+    The environment's pyproject.toml and uv.lock, VS Code's settings and
+    extensions, and the diagnose scripts all live in files the student
+    downloaded once and has no reason to maintain, so a fix to any of them
+    reaches them the same way: whatever is out of date is replaced with what
+    the website is publishing now, their own copy kept beside it, and the
+    environment is synced to the lock. VS Code's settings are merged rather
+    than replaced, so the student's own are kept.
     """
     folder = _folder()
 
@@ -233,6 +251,39 @@ def update(no_upgrade: bool) -> None:
         raise SystemExit(environment.update(folder, click.echo))
     except urllib.error.URLError as error:
         raise SystemExit(_offline(error))
+
+
+@main.command("retire-pixi")
+@click.argument("folders", nargs=-1, type=click.Path(file_okay=False, path_type=Path))
+@click.option("--yes", "-y", is_flag=True, help="Do not ask before removing anything.")
+@click.option("--shell", is_flag=True,
+              help="Also remove the pixi PATH lines the course added to your shell's files.")
+def retire_pixi(folders: tuple[Path, ...], yes: bool, shell: bool) -> None:
+    """Clear away what the pixi version of the course left on this computer.
+
+    For anyone who took the course before it moved to uv. Run it as:
+
+        uvx --from im-course-tools@latest im retire-pixi
+
+    With no FOLDER it finds old course folders itself. It removes their pixi
+    environments and pixi files, never your notebooks or data. It also removes
+    the pixi course's VS Code extension and the setting it left behind, and the
+    course's `pixi global` copy of im. It lists all of it and asks first.
+
+    It does not look for a newer `im` first: it is meant to be run by uvx with
+    @latest, which already is the newest, and from an old course folder's own
+    `im` an upgrade would be the pixi one this command is clearing away.
+    """
+    raise SystemExit(retire.retire(list(folders), click.echo, ask=_confirm_no,
+                                   yes=yes, shell=shell))
+
+
+def _confirm_no(question: str) -> bool:
+    """`_confirm`, defaulting to no: for questions about deleting things."""
+    try:
+        return click.confirm(question, default=False)
+    except (click.Abort, EOFError, OSError):
+        return False
 
 
 if __name__ == "__main__":                      # pragma: no cover

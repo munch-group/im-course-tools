@@ -14,11 +14,31 @@ import click
 import pytest
 from click.testing import CliRunner
 
-from im_course_tools import cli, release
+from im_course_tools import cli, environment, release, uvenv
 from im_course_tools.cli import main
 from im_course_tools.course import CourseFolderNotFound
 from im_course_tools.release import (CONDA, CONDA_GLOBAL, CONDA_PROJECT, PACKAGE, PIP,
-                              PIPX, SOURCE, Install)
+                                     PIPX, SOURCE, UV_PROJECT, UV_VENV, UVX, Install)
+
+COURSE_PYPROJECT = '[project]\nname = "instructing-machines"\nversion = "0.1.0"\n'
+
+
+def lock_naming(version: str) -> str:
+    """A uv.lock whose entry for this package is at `version`."""
+    return ('version = 1\nrevision = 3\nrequires-python = ">=3.13"\n\n'
+            '[[package]]\nname = "click"\nversion = "8.3.0"\n\n'
+            f'[[package]]\nname = "{PACKAGE}"\nversion = "{version}"\n'
+            'source = { registry = "https://pypi.org/simple" }\n')
+
+
+def uv_course(where: Path) -> tuple[Path, Path]:
+    """A uv course folder with the .venv uv builds in it: (folder, prefix)."""
+    folder = where / "instructing-machines"
+    prefix = folder / ".venv"
+    (prefix / "im_course_tools").mkdir(parents=True)
+    (prefix / "pyvenv.cfg").write_text("home = /x/bin\nuv = 0.13.0\nprompt = instructing-machines\n")
+    (folder / "pyproject.toml").write_text(COURSE_PYPROJECT)
+    return folder, prefix
 
 
 @pytest.fixture(autouse=True)
@@ -126,6 +146,44 @@ def test_a_pipx_install_is_recognised(tmp_path):
     assert release.describe(prefix, home=tmp_path, code=code_in(prefix)).kind == PIPX
 
 
+def test_the_venv_in_a_uv_course_folder_is_recognised(tmp_path):
+    """Before 0.2 this fell through to pip, whose upgrade a uv .venv cannot run."""
+    folder, prefix = uv_course(tmp_path)
+    install = release.describe(prefix, home=tmp_path / "home", code=code_in(prefix))
+    assert install.kind == UV_PROJECT
+    assert install.project == folder
+    assert install.upgradable
+
+
+def test_a_uv_venv_that_is_not_the_course_folder_is_upgraded_with_uv_pip(tmp_path,
+                                                                        monkeypatch):
+    folder, prefix = uv_course(tmp_path)
+    (folder / "pyproject.toml").write_text('[project]\nname = "my-own-thing"\n')
+    install = release.describe(prefix, home=tmp_path / "home", code=code_in(prefix))
+    assert install.kind == UV_VENV
+    monkeypatch.setattr(release.uvenv, "find_uv", lambda *a, **k: Path("/bin/uv"))
+    command, _ = release.upgrade_command(install)
+    assert command[:4] == ["/bin/uv", "pip", "install", "--upgrade"]
+
+
+def test_a_venv_uv_did_not_make_is_still_pip(tmp_path):
+    folder, prefix = uv_course(tmp_path)
+    (prefix / "pyvenv.cfg").write_text("home = /usr/bin\n")
+    assert release.describe(prefix, home=tmp_path, code=code_in(prefix)).kind == PIP
+
+
+def test_a_copy_run_by_uvx_is_recognised_and_never_upgraded(tmp_path, monkeypatch):
+    """It has no pip, and the next `uvx ... @latest` fetches a fresh one anyway."""
+    prefix = tmp_path / ".cache" / "uv" / "archive-v0" / "Ab12Cd"
+    (prefix / "im_course_tools").mkdir(parents=True)
+    install = release.describe(prefix, home=tmp_path, code=code_in(prefix), environ={})
+    assert install.kind == UVX
+    assert not install.upgradable
+    monkeypatch.setattr(release, "describe", lambda *a, **k: install)
+    monkeypatch.setattr(release, "ask_index", lambda *a, **k: pytest.fail("asked anyway"))
+    assert release.upgrade_if_newer(lambda line: None) is None
+
+
 def test_code_run_from_outside_the_prefix_is_a_checkout(tmp_path):
     """The dev case: what is installed is not what is running, so nothing to upgrade."""
     prefix = conda_prefix(tmp_path / "env")
@@ -167,6 +225,14 @@ def test_a_question_that_could_not_be_asked_is_retried_sooner(monkeypatch):
     assert release.fresh({"asked": now, "available": None})
     assert not release.fresh({"asked": now - release.RETRY_AFTER - 1, "available": None})
     assert release.fresh({"asked": now - release.RETRY_AFTER - 1, "available": "1.0"})
+
+
+def test_an_answer_to_one_question_is_not_read_as_the_answer_to_another(monkeypatch):
+    """A pixi global im from last year and this year's course im share a cache."""
+    release.write_cache("0.1.29", "conda")
+    monkeypatch.setattr(release, "ask_index", lambda *a, **k: "0.2.1")
+    assert release.latest(Install(UV_PROJECT, "0.2.0", Path("/x"))) == "0.2.1"
+    assert release.latest(Install(UV_PROJECT, "0.2.0", Path("/x"))) == "0.2.1"
 
 
 def test_the_check_can_be_switched_off_entirely(monkeypatch):
@@ -211,6 +277,13 @@ def test_a_pip_install_is_upgraded_with_pip(tools):
 def test_a_pipx_install_is_upgraded_with_pipx(tools):
     command, _ = release.upgrade_command(Install(PIPX, "0.1.3", Path("/x")))
     assert command == ["/bin/pipx", "upgrade", PACKAGE]
+
+
+def test_a_course_environment_is_told_to_run_im_update(tools):
+    """`uv sync` alone would rebuild from the lock already in the folder."""
+    command, folder = release.upgrade_command(Install(UV_PROJECT, "0.2.0", Path("/x"),
+                                                      project=Path("/c")))
+    assert command == ["im", "update"]
 
 
 def test_a_checkout_has_nothing_to_run(tools):
@@ -339,6 +412,16 @@ def test_a_course_install_is_run_again_through_pixi_quietly(tools, tmp_path):
     assert folder == tmp_path
 
 
+def test_a_uv_course_install_is_run_again_through_uv_quietly(monkeypatch, tmp_path):
+    """In the folder the student typed it in, with no second sync."""
+    monkeypatch.setattr(release.uvenv, "find_uv", lambda *a, **k: Path("/bin/uv"))
+    install = Install(UV_PROJECT, "0.2.0", Path("/x"), project=tmp_path)
+    command, folder = release.rerun_command(install, ["doctor", "--report"])
+    assert command == ["/bin/uv", "run", "--quiet", "--no-sync", "--project",
+                       str(tmp_path), "im", "doctor", "--report"]
+    assert folder is None
+
+
 def test_anywhere_else_it_is_the_script_beside_this_interpreter(monkeypatch, tmp_path,
                                                                 tools):
     """Not whatever `im` means on this PATH, which on a machine carrying two
@@ -429,7 +512,7 @@ def standing_in_one(tmp_path, monkeypatch):
     """A course folder, and the student standing in it."""
     folder = tmp_path / "instructing-machines"
     folder.mkdir()
-    (folder / "pixi.toml").write_text("[workspace]\n")
+    (folder / "pyproject.toml").write_text(COURSE_PYPROJECT)
     monkeypatch.setenv("IM_COURSE_FOLDER", str(folder))
     return folder
 
@@ -548,7 +631,7 @@ def test_a_command_that_offers_nothing_refreshes_nothing(upgradable, standing_in
 def course(tmp_path: Path) -> Path:
     folder = tmp_path / "instructing-machines"
     folder.mkdir()
-    (folder / "pixi.toml").write_text("[workspace]\n")
+    (folder / "pyproject.toml").write_text(COURSE_PYPROJECT)
     return folder
 
 
@@ -571,20 +654,26 @@ def test_update_can_be_told_to_leave_im_alone(course, monkeypatch):
 
 
 @pytest.fixture
-def quick_doctor(monkeypatch):
-    """The slow checks stood in for, so these tests are about the flag alone."""
-    from im_course_tools import checks
-    from im_course_tools.security import Survey
-    monkeypatch.setattr(checks.security, "survey", lambda _: Survey(products=[]))
-    monkeypatch.setattr(checks, "run_briefly", lambda *a, **k: None)
-    monkeypatch.setattr(checks, "search_briefly", lambda *a, **k: [])
+def quick_doctor(monkeypatch) -> dict:
+    """The scan stood in for, so these tests are about the flags alone.
+
+    Returns what the scan was handed.
+    """
+    seen = {}
+
+    def scan(echo, **kwargs):
+        seen.update(kwargs)
+        return 0
+
+    monkeypatch.setattr(cli, "diagnose", scan)
+    return seen
 
 
 def test_doctor_can_be_told_to_leave_im_alone(monkeypatch, quick_doctor):
     monkeypatch.setattr(release, "upgrade_if_newer",
                         lambda *a, **k: pytest.fail("upgraded anyway"))
     result = CliRunner().invoke(main, ["doctor", "--offline", "--no-upgrade"])
-    assert result.exit_code in (0, 1)
+    assert result.exit_code == 0
 
 
 def test_doctor_offline_never_reaches_for_a_new_version(monkeypatch, quick_doctor):
@@ -592,7 +681,22 @@ def test_doctor_offline_never_reaches_for_a_new_version(monkeypatch, quick_docto
     monkeypatch.setattr(release, "upgrade_if_newer",
                         lambda *a, **k: pytest.fail("asked anyway"))
     result = CliRunner().invoke(main, ["doctor", "--offline"])
-    assert result.exit_code in (0, 1)
+    assert result.exit_code == 0
+
+
+def test_doctor_in_ci_never_upgrades_and_says_so_to_the_scan(monkeypatch, quick_doctor):
+    """A test run must test the version it is about, not whatever is newest."""
+    monkeypatch.setattr(release, "upgrade_if_newer",
+                        lambda *a, **k: pytest.fail("upgraded anyway"))
+    result = CliRunner().invoke(main, ["doctor", "--ci"])
+    assert result.exit_code == 0
+    assert quick_doctor["ci"] is True and quick_doctor["fix"] is False
+
+
+def test_doctor_hands_fix_to_the_scan(monkeypatch, quick_doctor):
+    monkeypatch.setattr(release, "upgrade_if_newer", lambda *a, **k: None)
+    CliRunner().invoke(main, ["doctor", "--fix"])
+    assert quick_doctor["fix"] is True and quick_doctor["ci"] is False
 
 
 def test_doctor_reports_which_im_this_is(monkeypatch):
@@ -676,3 +780,85 @@ def test_the_question_defaults_to_yes(monkeypatch):
                         lambda question, **kwargs: seen.update(kwargs) or True)
     assert cli._confirm("Refresh it now?") is True
     assert seen["default"] is True
+
+
+# --- the uv course environment upgrading itself ------------------------------- #
+
+@pytest.fixture
+def course_site(tmp_path, monkeypatch) -> Path:
+    """The course website, publishing a lock that has moved this package to 0.2.1."""
+    site = tmp_path / "site"
+    (site / "uv").mkdir(parents=True)
+    (site / "uv" / "uv.lock").write_text(lock_naming("0.2.1"))
+    (site / "uv" / "pyproject.toml").write_text(COURSE_PYPROJECT)
+    monkeypatch.setenv("IM_COURSE_URL", site.as_uri())
+    return site
+
+
+def test_the_version_in_a_lock_is_read_off_its_package_entry():
+    assert release.locked_version(lock_naming("0.2.7")) == "0.2.7"
+    assert release.locked_version(lock_naming("0.2.7").replace("\n", "\r\n")) == "0.2.7"
+    assert release.locked_version("version = 1\n") is None
+
+
+def test_a_course_install_asks_the_courses_lock_rather_than_pypi(course_site):
+    assert release.ask_index(Install(UV_PROJECT, "0.2.0", Path("/x"))) == "0.2.1"
+
+
+def test_a_lock_that_has_not_moved_is_no_upgrade_at_all(course_site, monkeypatch,
+                                                         tmp_path):
+    """PyPI may have 0.2.2; until the course moves its lock there, nothing to do,
+    and nothing said: no upgrade that runs, changes nothing and runs again."""
+    (course_site / "uv" / "uv.lock").write_text(lock_naming("0.2.0"))
+    install = Install(UV_PROJECT, "0.2.0", tmp_path, project=tmp_path)
+    monkeypatch.setattr(release, "describe", lambda *a, **k: install)
+    calls = ran(monkeypatch, 0)
+    lines = []
+    assert release.upgrade_if_newer(lines.append, timeout=1) is None
+    assert calls == [] and lines == []
+
+
+def test_a_course_install_upgrades_by_syncing_to_the_courses_new_lock(
+        course_site, monkeypatch, tmp_path):
+    folder, prefix = uv_course(tmp_path)
+    (folder / "uv.lock").write_text(lock_naming("0.2.0"))
+    install = Install(UV_PROJECT, "0.2.0", prefix, project=folder)
+    monkeypatch.setattr(release, "describe", lambda *a, **k: install)
+    monkeypatch.setattr(uvenv, "find_uv", lambda *a, **k: Path("/bin/uv"))
+    monkeypatch.setattr(uvenv, "uv_version", lambda *a, **k: (0, 13, 0))
+    monkeypatch.setattr(environment.sys, "platform", "darwin")
+    calls = ran(monkeypatch, 0, becomes="0.2.1")
+
+    lines = []
+    assert release.upgrade_if_newer(lines.append, timeout=1) == 0
+    assert (folder / "uv.lock").read_text() == lock_naming("0.2.1")
+    assert (folder / "uv.lock.backup").read_text() == lock_naming("0.2.0")
+    assert calls[0][0] == ["/bin/uv", "sync", "--inexact", "--directory", str(folder)]
+    assert calls[1][0][:4] == ["/bin/uv", "run", "--quiet", "--no-sync"]
+    assert calls[1][0][-2:] == ["doctor", "--report"]
+
+
+def test_a_course_upgrade_that_changed_nothing_says_so_and_stops(
+        course_site, monkeypatch, tmp_path):
+    folder, prefix = uv_course(tmp_path)
+    install = Install(UV_PROJECT, "0.2.0", prefix, project=folder)
+    monkeypatch.setattr(release, "describe", lambda *a, **k: install)
+    monkeypatch.setattr(uvenv, "find_uv", lambda *a, **k: Path("/bin/uv"))
+    monkeypatch.setattr(uvenv, "uv_version", lambda *a, **k: (0, 13, 0))
+    monkeypatch.setattr(environment.sys, "platform", "darwin")
+    calls = ran(monkeypatch, 0, becomes="0.2.0")
+    lines = []
+    assert release.upgrade_if_newer(lines.append, timeout=1) == 1
+    assert "still 0.2.0" in "\n".join(lines)
+    assert len(calls) == 1                      # the sync, and no rerun
+
+
+def test_a_course_upgrade_offline_changes_nothing(monkeypatch, tmp_path):
+    monkeypatch.setenv("IM_COURSE_URL", (tmp_path / "nowhere").as_uri())
+    folder, prefix = uv_course(tmp_path)
+    install = Install(UV_PROJECT, "0.2.0", prefix, project=folder)
+    calls = ran(monkeypatch, 0)
+    lines = []
+    assert release.upgrade(install, lines.append) == 1
+    assert calls == []
+    assert not (folder / "uv.lock").exists()

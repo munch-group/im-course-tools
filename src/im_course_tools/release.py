@@ -7,10 +7,11 @@ reason to think of upgrading a tool that has never once asked them to. So `im`
 asks on their behalf, at most once a day, in the background, and says a single
 line when there is something newer.
 
-What that line says depends on how `im` got here. The conda package inside a
-course environment, a `pixi global install` and a `pip install` are three
-different things to upgrade, and telling a student the wrong one costs them an
-afternoon. So the question of how this copy was installed is answered first,
+What that line says depends on how `im` got here. The package inside a uv
+course folder's .venv, a throwaway copy run by `uvx`, the conda package inside
+a pixi-era course environment, a `pixi global install` and a `pip install` are
+five different things to upgrade, and telling a student the wrong one costs
+them an afternoon. So the question of how this copy was installed is answered first,
 from the machine rather than from a guess, and the answer decides both which
 index is asked and which command is offered.
 
@@ -19,9 +20,9 @@ running out of while it is running out of them — on Windows it plainly cannot 
 so the upgrade is something a command asks for, and what follows it is always a
 process of its own running the command again.
 
-A newer `im` is rarely on its own. The course folder's own files — the manifest,
-the lock file, the scripts that put VS Code and the kernel right — are published
-from the same build, so a student running any command in the days after a
+A newer `im` is rarely on its own. The course folder's own files — the
+pyproject.toml, the lock file, VS Code's settings — are published from the same
+build, so a student running any command in the days after a
 release is usually a student whose folder is out of date as well. Upgrading the
 package and stopping there hands them half of the fix, so the upgrade is
 followed by the offer of the other half. That half is asked about and the
@@ -43,7 +44,8 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
-from .course import MARKER, CourseFolderNotFound, course_folder
+from . import uvenv
+from .course import CourseFolderNotFound, course_folder, env_path, fetch_bytes
 
 PACKAGE = "im-course-tools"
 DEFAULT_OWNER = "munch-group"
@@ -58,10 +60,27 @@ RETRY_AFTER = 60 * 60
 CONDA_INDEX = "https://api.anaconda.org/package/{owner}/{package}"
 PYPI_INDEX = "https://pypi.org/pypi/{package}/json"
 
-# How this copy of `im` was installed. The first three are conda packages and
-# differ only in what upgrades them; the last is a checkout, where the code
-# being run is not the code that was installed and upgrading would change
-# nothing anybody could see.
+# How this copy of `im` was installed.
+#
+# The first is the one every student has from 0.2 on: im-course-tools is one of
+# the course folder's dependencies, so it lives in the .venv `uv sync` builds,
+# at the version the folder's uv.lock names. Upgrading it means getting the
+# course's newer uv.lock, not the newest release on PyPI (see `ask_index`).
+#
+# The second is `uvx --from im-course-tools@latest im ...`, which is how `im
+# doctor` runs when the course environment is the broken thing and how `im
+# retire-pixi` runs at all. uvx builds a throwaway environment in uv's cache,
+# with no pip in it, and the next `@latest` fetches a fresh one anyway, so it
+# never upgrades itself. A third uv kind is any other environment uv made, a
+# student's own project say, which is upgraded with `uv pip`.
+#
+# Then the three conda packages of the pixi-era course, which differ only in
+# what upgrades them; pipx; pip; and last a checkout, where the code being run
+# is not the code that was installed and upgrading would change nothing
+# anybody could see.
+UV_PROJECT = "uv-project"           # inside a course folder's .venv
+UVX = "uvx"                         # a throwaway copy run by uvx
+UV_VENV = "uv-venv"                 # some other environment uv built
 CONDA_PROJECT = "conda-project"     # inside a course folder's .pixi/envs
 CONDA_GLOBAL = "conda-global"       # pixi global install
 CONDA = "conda"                     # some other conda environment
@@ -70,6 +89,17 @@ PIP = "pip"
 SOURCE = "source"
 
 CONDA_KINDS = (CONDA_PROJECT, CONDA_GLOBAL, CONDA)
+
+# Where the course publishes the lock file its folders are built from, under
+# the uv part of the site. The version of im-course-tools it names is the
+# version every uv course folder is meant to have.
+COURSE_LOCK = env_path("uv.lock")
+COURSE_PYPROJECT = env_path("pyproject.toml")
+
+# The entry for this package in a uv.lock, which uv always writes as a
+# `[[package]]` table opening with its name and then its version.
+LOCKED = re.compile(r'^\[\[package\]\]\s*\nname\s*=\s*"' + re.escape(PACKAGE)
+                    + r'"\s*\nversion\s*=\s*"([^"]+)"', re.MULTILINE)
 
 # The folder names conda hangs off the end of a channel URL, which are not the
 # name of the account that published it.
@@ -88,15 +118,18 @@ class Install:
     version: str
     prefix: Path
     owner: str = DEFAULT_OWNER
-    project: Path | None = None     # the pixi project folder, when there is one
+    project: Path | None = None     # the course folder, when there is one
 
     @property
     def upgradable(self) -> bool:
-        return self.kind != SOURCE
+        return self.kind not in (SOURCE, UVX)
 
     @property
     def described(self) -> str:
         return {
+            UV_PROJECT: "the package in your course environment (.venv)",
+            UVX: "a temporary copy run by uvx",
+            UV_VENV: "a package in an environment uv made",
             CONDA_PROJECT: "the conda package in your course environment",
             CONDA_GLOBAL: "a pixi global install",
             CONDA: "a conda package",
@@ -200,8 +233,27 @@ def pixi_project(prefix: Path) -> Path | None:
     return None
 
 
+def uv_course_project(prefix: Path) -> Path | None:
+    """The uv course folder a `<folder>/.venv` prefix belongs to, if it is one.
+
+    All three have to hold: the prefix is called .venv, uv made it (its
+    pyvenv.cfg says `uv = ...`), and the folder around it is the course folder.
+    Before 0.2 none of this was asked, and a uv .venv fell through to the pip
+    case, whose upgrade runs `python -m pip` in an environment uv builds without
+    pip.
+    """
+    if prefix.name != uvenv.VENV:
+        return None
+    try:
+        if uvenv.built_by_uv(prefix) and uvenv.is_course_folder(prefix.parent):
+            return prefix.parent
+    except OSError:
+        return None
+    return None
+
+
 def describe(prefix: Path | None = None, home: Path | None = None,
-             code: Path | None = None) -> Install:
+             code: Path | None = None, environ: dict | None = None) -> Install:
     """How this copy of `im` was installed, asked of the machine rather than guessed."""
     prefix = Path(prefix) if prefix else Path(sys.prefix)
     home = Path(home) if home else Path.home()
@@ -209,6 +261,15 @@ def describe(prefix: Path | None = None, home: Path | None = None,
 
     if not running_from(prefix, code):
         return Install(SOURCE, version, prefix)
+
+    # Before the conda record and long before the pip fallback, because each of
+    # those would also say yes to a uv environment and then offer an upgrade
+    # that cannot work in one.
+    project = uv_course_project(prefix)
+    if project is not None:
+        return Install(UV_PROJECT, version, prefix, project=project)
+    if uvenv.running_under_uvx(prefix, environ):
+        return Install(UVX, version, prefix)
 
     record = conda_record(prefix)
     if record is not None:
@@ -223,6 +284,8 @@ def describe(prefix: Path | None = None, home: Path | None = None,
 
     if "pipx" in prefix.parts:
         return Install(PIPX, version, prefix)
+    if uvenv.built_by_uv(prefix):
+        return Install(UV_VENV, version, prefix)
     return Install(PIP, version, prefix)
 
 
@@ -273,6 +336,24 @@ def cache_file(home: Path | None = None) -> Path:
     return base / PACKAGE / "latest.json"
 
 
+def source_of(install: Install | None) -> str | None:
+    """Which question an answer in the cache is the answer to.
+
+    Three different questions get asked: the newest conda package, the newest
+    release on PyPI, and the version the course's uv.lock names. On a machine
+    with two kinds of `im` (a pixi global one left over from last year beside
+    the one in this year's course folder, say) one's answer must not be read as
+    the other's.
+    """
+    if install is None:
+        return None
+    if install.kind in CONDA_KINDS:
+        return "conda"
+    if install.kind == UV_PROJECT:
+        return "course-lock"
+    return "pypi"
+
+
 def read_cache() -> dict | None:
     try:
         return json.loads(cache_file().read_text(encoding="utf-8"))
@@ -280,20 +361,28 @@ def read_cache() -> dict | None:
         return None
 
 
-def write_cache(available: str | None) -> None:
+def write_cache(available: str | None, source: str | None = None) -> None:
     path = cache_file()
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({"asked": time.time(), "available": available}),
+        path.write_text(json.dumps({"asked": time.time(), "available": available,
+                                    "source": source}),
                         encoding="utf-8")
     except OSError:
         pass                                    # a cache that will not be written
                                                 # is not worth a word to a student
 
 
-def fresh(cached: dict | None) -> bool:
-    """Whether a remembered answer is recent enough to use without asking again."""
+def fresh(cached: dict | None, source: str | None = None) -> bool:
+    """Whether a remembered answer is recent enough to use without asking again.
+
+    With `source`, it also has to be the answer to the same question (see
+    `source_of`). An answer written before the cache said which question it was
+    for counts as any.
+    """
     if not cached:
+        return False
+    if source and cached.get("source") and cached.get("source") != source:
         return False
     age = time.time() - cached.get("asked", 0)
     return age < (GOOD_FOR if cached.get("available") else RETRY_AFTER)
@@ -308,8 +397,33 @@ def fetch_json(url: str, timeout: float) -> dict | None:
         return None
 
 
+def locked_version(lock: str) -> str | None:
+    """The version of im-course-tools a uv.lock names, or None if it names none."""
+    match = LOCKED.search(lock.replace("\r\n", "\n"))
+    return match.group(1) if match else None
+
+
+def ask_course_lock(timeout: float = 5.0) -> str | None:
+    """The version the course's published uv.lock names, or None if it cannot be had."""
+    try:
+        return locked_version(fetch_bytes(COURSE_LOCK, timeout=timeout)
+                              .decode("utf-8", "replace"))
+    except Exception:                           # offline is not an error here
+        return None
+
+
 def ask_index(install: Install, timeout: float = 5.0) -> str | None:
-    """The newest version, from whichever index this copy of `im` came from."""
+    """The newest version, from whichever index this copy of `im` came from.
+
+    For the copy in a uv course folder that is not an index at all but the
+    course's own uv.lock. The folder is pinned by its lock, so a release that
+    is on PyPI and not yet in the course's lock is not one this copy can be
+    upgraded to: `uv sync` would put the locked version straight back. Asking
+    the lock means "newer" only ever means newer than what the course has
+    moved to, so there is no upgrade that runs, changes nothing and runs again.
+    """
+    if install.kind == UV_PROJECT:
+        return ask_course_lock(timeout)
     if install.kind in CONDA_KINDS:
         data = fetch_json(CONDA_INDEX.format(owner=install.owner, package=PACKAGE), timeout)
         return (data or {}).get("latest_version")
@@ -317,10 +431,10 @@ def ask_index(install: Install, timeout: float = 5.0) -> str | None:
     return ((data or {}).get("info") or {}).get("version")
 
 
-def known_latest() -> str | None:
+def known_latest(install: Install | None = None) -> str | None:
     """The remembered answer, with no network and no waiting. None if there is none."""
     cached = read_cache()
-    return cached.get("available") if fresh(cached) else None
+    return cached.get("available") if fresh(cached, source_of(install)) else None
 
 
 def latest(install: Install | None = None, timeout: float = 5.0,
@@ -328,12 +442,14 @@ def latest(install: Install | None = None, timeout: float = 5.0,
     """The newest version there is, remembered if it was asked for recently."""
     if disabled():
         return None
+    install = install or describe()
+    source = source_of(install)
     if use_cache:
         cached = read_cache()
-        if fresh(cached):
+        if fresh(cached, source):
             return cached.get("available")
-    available = ask_index(install or describe(), timeout)
-    write_cache(available)
+    available = ask_index(install, timeout)
+    write_cache(available, source)
     return available
 
 
@@ -346,6 +462,15 @@ def upgrade_command(install: Install) -> tuple[list[str], Path | None] | None:
     environment with no conda on the PATH to drive it — which is worth saying
     plainly rather than offering a command that will not work.
     """
+    # `im update` rather than the `uv sync` it ends in: the sync alone would
+    # rebuild from the lock already in the folder, and getting the course's
+    # newer lock is the part a student cannot do by hand.
+    if install.kind == UV_PROJECT:
+        return ["im", "update"], None
+    if install.kind == UV_VENV:
+        uv = uvenv.find_uv()
+        return ([str(uv), "pip", "install", "--upgrade", "--python", sys.executable,
+                 PACKAGE], None) if uv else None
     pixi = shutil.which("pixi")
     if install.kind == CONDA_GLOBAL and pixi:
         return [pixi, "global", "update", PACKAGE], None
@@ -454,11 +579,20 @@ def rerun_command(install: Install, argv: list[str]) -> tuple[list[str], Path | 
     the name alone would pick the wrong one as often as not.
 
     A student's `im` lives inside the course environment, so it is reached the
-    way everything else in that folder is reached — through pixi, in the
-    folder, quietly, since pixi's own progress is not what was asked for.
-    Anywhere else, the interpreter running this one is the interpreter that was
-    upgraded, and the console script sitting beside it is the new one.
+    way everything else in that folder is reached: `uv run`, for the course
+    folder's project, quietly, since uv's own progress is not what was asked
+    for. `--no-sync` because the environment was synced a moment ago, and
+    `--project` rather than `--directory` so that the command runs again in
+    the folder the student typed it in, which `im doctor` looks at. A pixi-era
+    `im` is reached through pixi in the same way. Anywhere else, the
+    interpreter running this one is the interpreter that was upgraded, and the
+    console script sitting beside it is the new one.
     """
+    if install.kind == UV_PROJECT and install.project:
+        uv = uvenv.find_uv()
+        if uv is not None:
+            return [str(uv), "run", "--quiet", "--no-sync", "--project",
+                    str(install.project), "im", *argv], None
     pixi = shutil.which("pixi")
     if install.kind == CONDA_PROJECT and pixi and install.project:
         return [pixi, "--quiet", "run", "im", *argv], install.project
@@ -515,9 +649,15 @@ def folder_to_refresh(install: Install) -> Path | None:
         return course_folder()
     except (CourseFolderNotFound, OSError):     # or no working folder at all
         pass
+    if install.kind == UV_PROJECT and install.project is not None:
+        try:
+            if uvenv.is_course_folder(install.project):
+                return install.project
+        except OSError:
+            return None
     if install.kind == CONDA_PROJECT and install.project is not None:
         try:
-            if (install.project / MARKER).is_file():
+            if (install.project / "pixi.toml").is_file():
                 return install.project
         except OSError:
             return None
@@ -533,7 +673,7 @@ def refresh_folder(install: Install, echo, ask) -> None:
 
     This half is asked about and the upgrade is not, because they cost
     different things. Replacing one package takes seconds, and a student has no
-    way to have an opinion about it. `pixi install` takes minutes, and somebody
+    way to have an opinion about it. A full refresh can take minutes, and somebody
     who typed `im get iteration` between two classes is the only one who knows
     whether they have those minutes to give. Saying no costs them nothing: the
     command they say no to is named in the same breath, for later.
@@ -578,8 +718,62 @@ def refresh_folder(install: Install, echo, ask) -> None:
         echo("That did not finish. `im update` will take it up again.")
 
 
+def upgrade_course_environment(install: Install, echo) -> int:
+    """Upgrade the `im` in a uv course folder: the course's lock, then `uv sync`.
+
+    The folder's uv.lock pins this package like every other, so the newer one
+    arrives by fetching the lock the course publishes (and the pyproject.toml
+    it was made from, which has to agree with it) and syncing to it. Those two
+    files are the same ones `im update` keeps current, written the same way,
+    with the old ones kept as .backup.
+
+    `--inexact`, as everywhere `im` syncs, so that a package the student
+    installed from one of VS Code's prompts is not taken away again.
+    """
+    # Imported here rather than at the top: environment imports editor, which
+    # has nothing to do with the version check every command starts with.
+    from . import environment
+
+    folder = install.project
+    echo(f"Upgrading im from {install.version} to the version the course uses now.")
+    echo("")
+    try:
+        lock = fetch_bytes(COURSE_LOCK, timeout=60)
+        pyproject = fetch_bytes(COURSE_PYPROJECT, timeout=60)
+    except Exception as error:                  # offline, or the site is down
+        echo(f"Could not fetch the course's uv.lock: {error}")
+        echo("Check that you are online, then try again.")
+        return 1
+    for name, content in (("uv.lock", lock), ("pyproject.toml", pyproject)):
+        if environment.SANITY[name].encode("utf-8") not in content:
+            echo(f"What came back for {name} does not look like a {name}.")
+            echo("Nothing has been changed. Please tell your instructor.")
+            return 1
+        target = folder / name
+        if environment.differs(target, content, name):
+            environment.put(folder, name, content)
+
+    code = environment.sync(folder, echo)
+    if code != 0:
+        echo("")
+        echo("That did not finish cleanly. Bring the message above to class,")
+        echo("or run `im doctor` to find out why.")
+        return code
+
+    after = installed_now(install)
+    if after is not None and not newer(after, install.version):
+        echo("")
+        echo(f"That ran without complaining, but the version here is still {after}.")
+        echo("Running the command again will only say the same thing, so please")
+        echo("tell your instructor instead.")
+        return 1
+    return 0
+
+
 def upgrade(install: Install, echo) -> int:
     """Run the upgrade for this kind of install, and say plainly what happened."""
+    if install.kind == UV_PROJECT and install.project is not None:
+        return upgrade_course_environment(install, echo)
     prepared = upgrade_command(install)
     if prepared is None:
         echo(f"There is a newer im, but this one is {install.described},")
