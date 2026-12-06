@@ -54,6 +54,15 @@ jobs:
   conda_deployment_with_new_tag:
 
     name: Conda deployment of package for platform ${{ matrix.os }} 
+    # Release safety: 0.1.x only. From 0.2 on, im-course-tools is published to
+    # PyPI only, for as long as any pixi-era course folder is still in use.
+    # Every pixi student's `im` asks this conda channel for a newer version on
+    # every command and upgrades without asking; their folder caps the package
+    # below 0.2, so a 0.2 here would make that upgrade change nothing, fail,
+    # and stop every command they type. The guard is on the tag's name, so it
+    # covers v0.2.0, every v0.2.x.rcN, and anything later (v0.3, v1.0, ...).
+    # Remove it only once the last pixi folder has been retired.
+    if: ${{ startsWith(github.ref_name, 'v0.1.') || github.ref_name == 'v0.1' }}
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
